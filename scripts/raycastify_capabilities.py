@@ -16,10 +16,33 @@ from typing import Any, Callable
 
 
 DEFAULT_TTL_SECONDS = 6 * 60 * 60
+SCHEMA_VERSION = 2
 
 
 class CatalogError(RuntimeError):
     """A user-actionable catalog failure."""
+
+
+def _write_private_json(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        os.chmod(path.parent, 0o700)
+    except OSError:
+        pass
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".json", dir=path.parent)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            json.dump(data, output, indent=2, sort_keys=True)
+            output.write("\n")
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def default_extensions_root() -> Path:
@@ -64,26 +87,100 @@ def _fields(value: Any, allowed: tuple[str, ...]) -> dict[str, Any]:
     return {key: value[key] for key in allowed if key in value and value[key] is not None}
 
 
+def _input_fields(value: Any) -> dict[str, Any]:
+    return _fields(
+        value,
+        ("name", "title", "label", "description", "type", "required", "placeholder", "default", "data", "keywords"),
+    )
+
+
+def _default_evidence() -> tuple[dict[str, str], dict[str, str]]:
+    return ({"state": "not_inspected"}, {"state": "not_verified"})
+
+
 def _sanitize_manifest(data: dict[str, Any], directory: str, signature: dict[str, Any]) -> dict[str, Any]:
     item = _fields(data, ("name", "title", "description", "version"))
     item["directory"] = directory
     item["manifest"] = signature
-    item["commands"] = []
+    item["source"] = {
+        "version": {"state": "declared", "value": data["version"]}
+        if data.get("version") is not None else {"state": "unavailable"},
+        "manifest": {"file": "package.json", **signature},
+    }
+    item["metadata"] = _fields(
+        data,
+        ("access", "ai", "author", "categories", "contributors", "icon", "keywords", "license", "owner", "platforms"),
+    )
+    item["inputs"] = {
+        "preferences": [_input_fields(preference) for preference in data.get("preferences", []) if isinstance(preference, dict)]
+        if isinstance(data.get("preferences", []), list) else []
+    }
+    capabilities: list[dict[str, Any]] = []
     for command in data.get("commands", []) if isinstance(data.get("commands", []), list) else []:
-        clean = _fields(command, ("name", "title", "subtitle", "description", "mode", "confirmation"))
+        clean = _fields(
+            command,
+            ("name", "title", "subtitle", "description", "mode", "disabledByDefault", "interval", "keywords"),
+        )
+        clean["kind"] = "command"
+        clean["purpose"] = command.get("description") or command.get("title") or command.get("name")
         arguments = command.get("arguments", []) if isinstance(command, dict) else []
-        clean["arguments"] = [
-            _fields(argument, ("name", "type", "required", "description", "placeholder"))
-            for argument in arguments
-            if isinstance(argument, dict)
-        ]
-        item["commands"].append(clean)
+        preferences = command.get("preferences", []) if isinstance(command, dict) else []
+        clean["inputs"] = {
+            "arguments": [_input_fields(argument) for argument in arguments if isinstance(argument, dict)]
+            if isinstance(arguments, list) else [],
+            "preferences": [_input_fields(preference) for preference in preferences if isinstance(preference, dict)]
+            if isinstance(preferences, list) else [],
+        }
+        clean["arguments"] = clean["inputs"]["arguments"]
+        clean["execution"], clean["verification"] = _default_evidence()
+        capabilities.append(clean)
     tools = data.get("tools", data.get("aiTools", []))
-    item["tools"] = [
-        _fields(tool, ("name", "title", "description", "confirmation", "input"))
-        for tool in tools if isinstance(tool, dict)
-    ] if isinstance(tools, list) else []
+    if isinstance(tools, list):
+        for tool in tools:
+            if not isinstance(tool, dict):
+                continue
+            clean = _fields(tool, ("name", "title", "description", "instructions", "confirmation"))
+            clean["kind"] = "tool"
+            clean["purpose"] = tool.get("description") or tool.get("title") or tool.get("name")
+            clean["inputs"] = {
+                "schema": tool.get("input") if isinstance(tool.get("input"), dict) else {},
+                "parameters": [_input_fields(parameter) for parameter in tool.get("parameters", []) if isinstance(parameter, dict)]
+                if isinstance(tool.get("parameters", []), list) else [],
+            }
+            clean["execution"], clean["verification"] = _default_evidence()
+            capabilities.append(clean)
+    item["capabilities"] = capabilities
+    # Compatibility views for callers written against schema v1.
+    item["commands"] = [capability for capability in capabilities if capability["kind"] == "command"]
+    item["tools"] = [capability for capability in capabilities if capability["kind"] == "tool"]
     return item
+
+
+def _routes(extensions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    routes: list[dict[str, Any]] = []
+    for extension in extensions:
+        for capability in extension.get("capabilities", []):
+            verification_state = capability.get("verification", {}).get("state")
+            execution_state = capability.get("execution", {}).get("state")
+            if verification_state == "executed_verified":
+                evidence_state = "execution_verified"
+            elif execution_state == "source_inspected":
+                evidence_state = "source_inspected"
+            elif execution_state == "stale":
+                evidence_state = "stale"
+            else:
+                evidence_state = "metadata_only"
+            routes.append({
+                "extension_name": extension.get("name"),
+                "extension_title": extension.get("title"),
+                "capability_kind": capability.get("kind"),
+                "capability_name": capability.get("name"),
+                "title": capability.get("title"),
+                "purpose": capability.get("purpose"),
+                "mode": capability.get("mode"),
+                "evidence_state": evidence_state,
+            })
+    return routes
 
 
 class CapabilityCatalog:
@@ -91,10 +188,12 @@ class CapabilityCatalog:
         self,
         extensions_root: Path | None = None,
         cache_path: Path | None = None,
+        evidence_path: Path | None = None,
         now: Callable[[], float] = time.time,
     ) -> None:
         self.extensions_root = Path(extensions_root or default_extensions_root())
         self.cache_path = Path(cache_path or default_cache_path())
+        self.evidence_path = Path(evidence_path or self.cache_path.with_name("evidence.json"))
         self.now = now
 
     def refresh(self) -> dict[str, Any]:
@@ -117,37 +216,121 @@ class CapabilityCatalog:
                 })
 
         extensions.sort(key=lambda item: (str(item.get("title", "")).casefold(), str(item.get("name", "")).casefold()))
+        self._apply_evidence(extensions)
         timestamp = self.now()
         catalog = {
-            "schema_version": 1,
+            "schema_version": SCHEMA_VERSION,
             "generated_at": timestamp,
             "generated_at_iso": datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat(),
             "extensions": extensions,
+            "routes": _routes(extensions),
             "warnings": warnings,
         }
         self._write(catalog)
         return catalog
 
     def _write(self, catalog: dict[str, Any]) -> None:
-        self.cache_path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        _write_private_json(self.cache_path, catalog)
+
+    def _read_evidence(self) -> dict[str, Any]:
         try:
-            os.chmod(self.cache_path.parent, 0o700)
-        except OSError:
-            pass
-        descriptor, temporary = tempfile.mkstemp(prefix=".capabilities-", suffix=".json", dir=self.cache_path.parent)
-        try:
-            os.fchmod(descriptor, 0o600)
-            with os.fdopen(descriptor, "w", encoding="utf-8") as output:
-                json.dump(catalog, output, indent=2, sort_keys=True)
-                output.write("\n")
-            os.replace(temporary, self.cache_path)
-            os.chmod(self.cache_path, 0o600)
-        except Exception:
+            data = json.loads(self.evidence_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
+            return {"schema_version": 1, "records": {}}
+        if not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("records"), dict):
+            return {"schema_version": 1, "records": {}}
+        return data
+
+    @staticmethod
+    def _evidence_key(extension_name: str, capability_kind: str, capability_name: str) -> str:
+        return json.dumps([extension_name, capability_kind, capability_name], separators=(",", ":"))
+
+    def _apply_evidence(self, extensions: list[dict[str, Any]]) -> None:
+        records = self._read_evidence()["records"]
+        for extension in extensions:
+            for capability in extension.get("capabilities", []):
+                key = self._evidence_key(
+                    str(extension.get("name", "")), str(capability.get("kind", "")), str(capability.get("name", ""))
+                )
+                record = records.get(key)
+                if not isinstance(record, dict):
+                    continue
+                stale = record.get("manifest_sha256") != extension.get("manifest", {}).get("sha256")
+                base = (self.extensions_root / str(extension.get("directory", ""))).resolve()
+                for source in record.get("source_files", []):
+                    try:
+                        path = (base / str(source["path"])).resolve()
+                        path.relative_to(base)
+                        stale = stale or _signature(path) != source.get("signature")
+                    except (OSError, KeyError, ValueError):
+                        stale = True
+                capability["evidence"] = {
+                    "manifest_sha256": record.get("manifest_sha256"),
+                    "source_files": [
+                        {"path": source.get("path"), **source.get("signature", {})}
+                        for source in record.get("source_files", []) if isinstance(source, dict)
+                    ],
+                    "recorded_at": record.get("recorded_at"),
+                }
+                if stale:
+                    capability["execution"] = {"state": "stale"}
+                    capability["verification"] = {"state": "stale"}
+                else:
+                    capability["execution"] = record["execution"]
+                    capability["verification"] = record["verification"]
+
+    def record_evidence(
+        self,
+        *,
+        extension_name: str,
+        capability_kind: str,
+        capability_name: str,
+        classification: str,
+        mechanism: str,
+        source_files: list[str],
+        verification: dict[str, Any],
+    ) -> dict[str, Any]:
+        allowed_classifications = {"independent_mechanism", "raycast_runtime_only", "launch_only"}
+        allowed_verifications = {"not_verified", "code_inspected", "executed_verified"}
+        if classification not in allowed_classifications:
+            raise CatalogError(f"unsupported execution classification: {classification}")
+        if verification.get("state") not in allowed_verifications:
+            raise CatalogError(f"unsupported verification state: {verification.get('state')}")
+        catalog = self.use()
+        extension = next((item for item in catalog["extensions"] if item.get("name") == extension_name), None)
+        if extension is None:
+            raise CatalogError(f"installed extension not found: {extension_name}")
+        capability = next((item for item in extension["capabilities"] if
+                           item.get("kind") == capability_kind and item.get("name") == capability_name), None)
+        if capability is None:
+            raise CatalogError(f"declared capability not found: {capability_kind}/{capability_name}")
+        base = (self.extensions_root / str(extension["directory"])).resolve()
+        sources = []
+        for relative in source_files:
+            path = (base / relative).resolve()
             try:
-                os.unlink(temporary)
-            except OSError:
-                pass
-            raise
+                path.relative_to(base)
+            except ValueError as error:
+                raise CatalogError(f"source file escapes extension directory: {relative}") from error
+            if not path.is_file():
+                raise CatalogError(f"source file not found in extension: {relative}")
+            sources.append({"path": relative, "signature": _signature(path)})
+        timestamp = self.now()
+        record = {
+            "manifest_sha256": extension["manifest"]["sha256"],
+            "source_files": sources,
+            "recorded_at": datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat(),
+            "execution": {
+                "state": "source_inspected",
+                "classification": classification,
+                "mechanism": mechanism,
+            },
+            "verification": dict(verification),
+        }
+        evidence = self._read_evidence()
+        evidence["records"][self._evidence_key(extension_name, capability_kind, capability_name)] = record
+        _write_private_json(self.evidence_path, evidence)
+        return self.refresh()
 
     def _read(self) -> dict[str, Any] | None:
         try:
@@ -156,7 +339,7 @@ class CapabilityCatalog:
             return None
         except (OSError, UnicodeError, json.JSONDecodeError):
             return None
-        return data if isinstance(data, dict) and data.get("schema_version") == 1 else None
+        return data if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION else None
 
     @staticmethod
     def _matches(item: dict[str, Any], query: str) -> bool:
@@ -176,6 +359,25 @@ class CapabilityCatalog:
                     return True
             except OSError:
                 return True
+            records = self._read_evidence()["records"]
+            base = path.parent.resolve()
+            for key, record in records.items():
+                try:
+                    identity = json.loads(key)
+                except (TypeError, json.JSONDecodeError):
+                    continue
+                if not isinstance(identity, list) or not identity or identity[0] != item.get("name"):
+                    continue
+                if record.get("manifest_sha256") != item.get("manifest", {}).get("sha256"):
+                    return True
+                for source in record.get("source_files", []):
+                    try:
+                        source_path = (base / str(source["path"])).resolve()
+                        source_path.relative_to(base)
+                        if _signature(source_path) != source.get("signature"):
+                            return True
+                    except (OSError, KeyError, ValueError):
+                        return True
         return False
 
     def use(self, ttl_seconds: int = DEFAULT_TTL_SECONDS, selected: str | None = None) -> dict[str, Any]:
@@ -191,6 +393,27 @@ class CapabilityCatalog:
         catalog = self.use(ttl_seconds=ttl_seconds, selected=query)
         return [item for item in catalog["extensions"] if self._matches(item, query)]
 
+    @staticmethod
+    def _route_matches(route: dict[str, Any], query: str) -> bool:
+        terms = [term for term in query.casefold().split() if term]
+        haystack = " ".join(str(route.get(field, "")) for field in (
+            "extension_name", "extension_title", "capability_name", "title", "purpose"
+        )).casefold()
+        return bool(terms) and all(term in haystack for term in terms)
+
+    def route(self, query: str, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> list[dict[str, Any]]:
+        catalog = self.use(ttl_seconds=ttl_seconds)
+        matches = [route for route in catalog["routes"] if self._route_matches(route, query)]
+        if not matches:
+            catalog = self.refresh()
+            matches = [route for route in catalog["routes"] if self._route_matches(route, query)]
+        if matches:
+            selected = str(matches[0].get("extension_name", ""))
+            if selected and self._selected_changed(catalog, selected):
+                catalog = self.refresh()
+                matches = [route for route in catalog["routes"] if self._route_matches(route, query)]
+        return matches
+
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -202,6 +425,12 @@ def _parser() -> argparse.ArgumentParser:
     subparsers.add_parser("refresh", help="rebuild the catalog now")
     find_parser = subparsers.add_parser("find", help="find an extension by name or title")
     find_parser.add_argument("query")
+    route_parser = subparsers.add_parser("route", help="find cached command/tool routes by purpose and identity")
+    route_parser.add_argument("query")
+    evidence_parser = subparsers.add_parser(
+        "record-evidence", help="merge a locally reviewed source/execution evidence JSON record"
+    )
+    evidence_parser.add_argument("file", type=Path)
     subparsers.add_parser("status", help="show cache freshness metadata")
     return parser
 
@@ -215,6 +444,20 @@ def main(argv: list[str] | None = None) -> int:
             result: Any = catalog.refresh()
         elif args.command == "find":
             result = catalog.find(args.query, ttl_seconds=ttl)
+        elif args.command == "route":
+            result = catalog.route(args.query, ttl_seconds=ttl)
+        elif args.command == "record-evidence":
+            try:
+                payload = json.loads(args.file.read_text(encoding="utf-8"))
+            except (OSError, UnicodeError, json.JSONDecodeError) as error:
+                raise CatalogError(f"cannot read evidence JSON: {error}") from error
+            required = {
+                "extension_name", "capability_kind", "capability_name", "classification",
+                "mechanism", "source_files", "verification",
+            }
+            if not isinstance(payload, dict) or set(payload) != required:
+                raise CatalogError("evidence JSON must contain exactly the documented fields")
+            result = catalog.record_evidence(**payload)
         else:
             result = catalog.use(ttl_seconds=ttl)
             if args.command == "status":

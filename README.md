@@ -45,9 +45,32 @@ Manual inspection and refresh:
 python3 scripts/raycastify_capabilities.py status
 python3 scripts/raycastify_capabilities.py refresh
 python3 scripts/raycastify_capabilities.py find "Things"
+python3 scripts/raycastify_capabilities.py route "today todos"
 ```
 
 The helper writes the cache atomically with user-only permissions. Invalid manifests become warnings while valid entries remain usable. Missing roots and local I/O failures return a clear non-zero error.
+
+### Local map contents
+
+The supported configuration source is per-extension package manifests plus implementation bundles/source maps. Raycastify derives a small unified local cache so function requests do not rescan every installed manifest and source artifact.
+
+| Level | Stored information |
+| --- | --- |
+| Extension | Identity, declared version availability, selected package metadata, extension preferences, manifest provenance |
+| Command | Title, purpose, mode, relevant command metadata, arguments, command preferences |
+| AI tool | Title, purpose, confirmation declaration, input schema and parameters |
+| Route | Compact extension/function identity, purpose, mode and evidence state for fast cached matching |
+| Evidence | Mechanism classification, extension-relative source hashes, inspection time and explicit verification state |
+
+Shortcuts, hotkeys, aliases, and user preference values are not collected. Manifest functions start as `metadata_only`; source inspection can promote them to `source_inspected`, and only a successful authorized execution can mark them `execution_verified`. Evidence is stored separately at `~/.cache/raycastify/evidence.json`, remains local, and becomes stale when its manifest or source changes.
+
+To merge a reviewed evidence record:
+
+```sh
+python3 scripts/raycastify_capabilities.py record-evidence /path/to/local-evidence.json
+```
+
+The JSON record contains exactly `extension_name`, `capability_kind`, `capability_name`, `classification`, `mechanism`, `source_files`, and `verification`. Source paths must be relative to the selected installed extension. This repository never ships a personal capability map or evidence file.
 
 ## Execution and authorization boundaries
 
@@ -55,7 +78,7 @@ Raycastify reads safe manifest metadata to select one extension, inspects only t
 
 Manifest metadata is not user authorization. Raycastify does not bypass OS/app permissions, expose credentials, mutate Raycast configuration, or infer permission for consequential actions. File transformations preserve the original and require validation of the output.
 
-Known verified mechanism patterns from development include Apple Mail through `osascript`, Things Today through JXA, and PDF Compression through its bundled Swift executable. These are patterns, not permanent contracts: the installed manifest and implementation are rechecked before every actual execution.
+Known mechanism patterns from development include Apple Mail through local files or `osascript`, Things Today through JXA, and PDF Compression through its bundled Swift executable. These are patterns, not permanent contracts: each selected installed implementation and its evidence state must be checked before execution.
 
 ## Test
 

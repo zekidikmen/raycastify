@@ -9,9 +9,9 @@ Route an explicitly invoked request through an installed Raycast extension's rea
 
 ## Discover and select
 
-Run `python3 scripts/raycastify_capabilities.py find "<extension or task>"` from this skill directory. The first use creates a private local cache; later uses refresh it after six hours by default and immediately recheck a selected extension for removal or manifest changes. Run `python3 scripts/raycastify_capabilities.py refresh` when the user requests a refresh. `RAYCAST_EXTENSIONS_DIR`, `RAYCASTIFY_CACHE_FILE`, and `RAYCASTIFY_CACHE_TTL_SECONDS` override portable defaults.
+Run `python3 scripts/raycastify_capabilities.py route "<requested function>"` from this skill directory. It searches a prebuilt function-level index of every declared command and AI tool, then revalidates only the selected extension. Use `find "<extension>"` to inspect its full hierarchy. The first use creates a private local cache; later uses refresh it after six hours by default and immediately recheck a selected extension for removal, manifest changes, or changes to evidence source files. Run `refresh` when the user requests a refresh. `RAYCAST_EXTENSIONS_DIR`, `RAYCASTIFY_CACHE_FILE`, and `RAYCASTIFY_CACHE_TTL_SECONDS` override portable defaults.
 
-Use manifest identity, commands, arguments, AI tools, descriptions, and confirmation flags only for routing. If no extension matches, refresh once, then report that Raycast core built-ins are not present in the extension catalog.
+The local map preserves extension metadata, extension/command preferences, command modes and arguments, and AI tool input schemas. It intentionally does not inspect or record shortcuts, hotkeys, aliases, or user preference values. Use manifest declarations only for routing. If no local route matches, refresh once, then report that Raycast core built-ins and the deferred public catalog are not present in this map.
 
 Inspect only the selected extension's relevant compiled file or source map to establish the current method, inputs, side effects, and result shape. Prefer embedded original source in `.js.map` files. Classify the capability:
 
@@ -20,6 +20,8 @@ Inspect only the selected extension's relevant compiled file or source map to es
 - `launch only`: a command or deep link launches Raycast but cannot return a reliable result without UI automation.
 
 Invoke only an independently verified underlying mechanism through available host tools. Do not execute a compiled extension bundle merely because it exports a command, and do not invent a CLI or replacement connector.
+
+After source inspection, store a local evidence record with `record-evidence <json-file>`. The record must identify the installed extension and declared capability, classify its mechanism, name only extension-relative source files, and state whether it was merely code-inspected or actually execution-verified. Evidence is tied to manifest and source hashes; changed evidence becomes `stale`. Never promote `metadata_only` or `source_inspected` to successful execution.
 
 ## Authorization and safety
 

@@ -1,11 +1,13 @@
 import json
+import io
 import os
 import stat
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
 
-from scripts.raycastify_capabilities import CapabilityCatalog, CatalogError
+from scripts.raycastify_capabilities import CapabilityCatalog, CatalogError, main
 
 
 def write_manifest(root: Path, directory: str, **overrides) -> Path:
@@ -109,6 +111,224 @@ class CapabilityCatalogTests(unittest.TestCase):
 
         self.assertEqual(catalog.find("MAIL")[0]["name"], "apple-mail")
         self.assertEqual(catalog.find("calendar"), [])
+
+    def test_catalog_preserves_full_declared_command_and_tool_hierarchy(self):
+        write_manifest(
+            self.extensions,
+            "one",
+            access="fullDiskAccess",
+            platforms=["macOS"],
+            categories=["Productivity"],
+            preferences=[{"name": "scope", "label": "Scope", "type": "textfield", "required": True}],
+            commands=[
+                {
+                    "name": "search",
+                    "title": "Search",
+                    "subtitle": "Local",
+                    "description": "Search local items",
+                    "mode": "view",
+                    "keywords": ["find"],
+                    "disabledByDefault": True,
+                    "interval": "5m",
+                    "arguments": [
+                        {
+                            "name": "query",
+                            "title": "Query",
+                            "description": "Text to find",
+                            "type": "text",
+                            "required": True,
+                            "placeholder": "Search",
+                            "data": [{"title": "Recent", "value": "recent"}],
+                        }
+                    ],
+                    "preferences": [
+                        {"name": "limit", "title": "Limit", "type": "textfield", "default": "10"}
+                    ],
+                }
+            ],
+            tools=[
+                {
+                    "name": "lookup",
+                    "title": "Lookup",
+                    "description": "Look up one item",
+                    "instructions": "Return a concise result",
+                    "confirmation": False,
+                    "input": {"type": "object", "properties": {"id": {"type": "string"}}},
+                    "parameters": [{"name": "fallback", "type": "string"}],
+                }
+            ],
+        )
+
+        extension = self.catalog().refresh()["extensions"][0]
+
+        self.assertEqual(extension["metadata"]["platforms"], ["macOS"])
+        self.assertEqual(extension["inputs"]["preferences"][0]["name"], "scope")
+        self.assertEqual(extension["inputs"]["preferences"][0]["label"], "Scope")
+        self.assertEqual(
+            [(node["kind"], node["name"]) for node in extension["capabilities"]],
+            [("command", "search"), ("tool", "lookup")],
+        )
+        command, tool = extension["capabilities"]
+        self.assertEqual(command["mode"], "view")
+        self.assertEqual(command["inputs"]["arguments"][0]["data"][0]["value"], "recent")
+        self.assertEqual(command["inputs"]["preferences"][0]["default"], "10")
+        self.assertEqual(tool["inputs"]["schema"]["properties"]["id"]["type"], "string")
+        self.assertEqual(tool["inputs"]["parameters"][0]["name"], "fallback")
+        self.assertEqual(command["execution"]["state"], "not_inspected")
+        self.assertEqual(command["verification"]["state"], "not_verified")
+
+    def test_unavailable_optional_metadata_is_explicit_not_invented(self):
+        write_manifest(self.extensions, "one", version=None)
+
+        extension = self.catalog().refresh()["extensions"][0]
+
+        self.assertEqual(extension["source"]["version"], {"state": "unavailable"})
+        self.assertEqual(extension["inputs"]["preferences"], [])
+        self.assertNotIn("shortcut", json.dumps(extension).casefold())
+
+    def test_route_uses_cached_function_index_and_revalidates_only_selected_extension(self):
+        write_manifest(
+            self.extensions,
+            "mail-dir",
+            name="mail",
+            title="Apple Mail",
+            commands=[{
+                "name": "see-mail-accounts",
+                "title": "See Mail Accounts",
+                "description": "See configured mail accounts",
+                "mode": "view",
+            }],
+        )
+        write_manifest(
+            self.extensions,
+            "other-dir",
+            name="other",
+            title="Original Other",
+            commands=[{"name": "unrelated", "title": "Unrelated", "mode": "view"}],
+        )
+        catalog = self.catalog(now=100)
+        built = catalog.refresh()
+        self.assertEqual(built["routes"][0]["evidence_state"], "metadata_only")
+
+        write_manifest(
+            self.extensions,
+            "other-dir",
+            name="other",
+            title="Changed Other",
+            commands=[{"name": "unrelated", "title": "Unrelated", "mode": "view"}],
+        )
+        matches = self.catalog(now=101).route("configured mail accounts", ttl_seconds=100)
+
+        self.assertEqual(matches[0]["extension_name"], "mail")
+        self.assertEqual(matches[0]["capability_name"], "see-mail-accounts")
+        cached = json.loads(self.cache.read_text())
+        other = next(item for item in cached["extensions"] if item["name"] == "other")
+        self.assertEqual(other["title"], "Original Other")
+
+    def test_source_evidence_and_execution_verification_are_provenanced_and_persist(self):
+        write_manifest(
+            self.extensions,
+            "mail-dir",
+            name="mail",
+            title="Apple Mail",
+            commands=[{
+                "name": "see-mail-accounts",
+                "title": "See Mail Accounts",
+                "description": "See configured mail accounts",
+                "mode": "view",
+            }],
+        )
+        source = self.extensions / "mail-dir" / "see-mail-accounts.js"
+        source.write_text("runAppleScript('accounts')", encoding="utf-8")
+        catalog = self.catalog(now=100)
+        catalog.refresh()
+
+        recorded = catalog.record_evidence(
+            extension_name="mail",
+            capability_kind="command",
+            capability_name="see-mail-accounts",
+            classification="independent_mechanism",
+            mechanism="AppleScript via osascript",
+            source_files=["see-mail-accounts.js"],
+            verification={
+                "state": "executed_verified",
+                "checked_at": "2026-09-09T12:00:00+00:00",
+                "summary": "Returned an integer account count",
+            },
+        )
+
+        capability = recorded["extensions"][0]["capabilities"][0]
+        self.assertEqual(capability["execution"]["state"], "source_inspected")
+        self.assertEqual(capability["execution"]["classification"], "independent_mechanism")
+        self.assertEqual(capability["verification"]["state"], "executed_verified")
+        self.assertEqual(capability["evidence"]["manifest_sha256"], recorded["extensions"][0]["manifest"]["sha256"])
+        self.assertEqual(capability["evidence"]["source_files"][0]["path"], "see-mail-accounts.js")
+        self.assertNotIn(str(self.extensions), json.dumps(recorded))
+        self.assertEqual(recorded["routes"][0]["evidence_state"], "execution_verified")
+
+        refreshed = self.catalog(now=101).refresh()
+        self.assertEqual(refreshed["extensions"][0]["capabilities"][0]["verification"]["state"], "executed_verified")
+
+    def test_changed_source_marks_recorded_evidence_stale(self):
+        write_manifest(
+            self.extensions,
+            "mail-dir",
+            name="mail",
+            commands=[{"name": "see-mail-accounts", "title": "Accounts", "mode": "view"}],
+        )
+        source = self.extensions / "mail-dir" / "see-mail-accounts.js"
+        source.write_text("version one", encoding="utf-8")
+        catalog = self.catalog(now=100)
+        catalog.refresh()
+        catalog.record_evidence(
+            extension_name="mail",
+            capability_kind="command",
+            capability_name="see-mail-accounts",
+            classification="independent_mechanism",
+            mechanism="AppleScript via osascript",
+            source_files=["see-mail-accounts.js"],
+            verification={"state": "code_inspected"},
+        )
+        source.write_text("version two", encoding="utf-8")
+
+        matches = self.catalog(now=101).route("Accounts", ttl_seconds=100)
+        capability = json.loads(self.cache.read_text())["extensions"][0]["capabilities"][0]
+
+        self.assertEqual(matches[0]["evidence_state"], "stale")
+        self.assertEqual(capability["execution"]["state"], "stale")
+        self.assertEqual(capability["verification"]["state"], "stale")
+
+    def test_record_evidence_cli_accepts_a_portable_local_json_record(self):
+        write_manifest(
+            self.extensions,
+            "mail-dir",
+            name="mail",
+            commands=[{"name": "accounts", "title": "Accounts", "mode": "view"}],
+        )
+        (self.extensions / "mail-dir" / "accounts.js").write_text("source", encoding="utf-8")
+        self.catalog().refresh()
+        request = self.base / "record.json"
+        request.write_text(json.dumps({
+            "extension_name": "mail",
+            "capability_kind": "command",
+            "capability_name": "accounts",
+            "classification": "independent_mechanism",
+            "mechanism": "AppleScript via osascript",
+            "source_files": ["accounts.js"],
+            "verification": {"state": "code_inspected"},
+        }), encoding="utf-8")
+        output = io.StringIO()
+
+        with redirect_stdout(output):
+            exit_code = main([
+                "--extensions-dir", str(self.extensions),
+                "--cache-file", str(self.cache),
+                "record-evidence", str(request),
+            ])
+
+        self.assertEqual(exit_code, 0)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result["routes"][0]["evidence_state"], "source_inspected")
 
 
 if __name__ == "__main__":
