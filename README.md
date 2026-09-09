@@ -33,9 +33,11 @@ Use Raycast to compress this PDF and report the visual result.
 
 `RC`, `Things`, `Apple Mail`, or another app/extension name alone does not activate Raycastify.
 
-On first use, the setup wizard reports real stages and creates `Wiki/` beside the installed `SKILL.md`. It does not ask for a destination or show simulated percentages. Subsequent invocations skip setup and consult the generated Wiki first.
+On first use, the setup wizard reports real stages and creates a shared per-user Wiki. It does not ask for a destination or show simulated percentages. Separate installs used by agents under the same OS user resolve the same Wiki and cache paths; subsequent invocations skip setup and consult the generated Wiki first.
 
-Internal catalog state is stored at `~/.cache/raycastify/capabilities.json`, refreshed when older than six hours, and revalidated for the selected extension on each use. Evidence remains at `~/.cache/raycastify/evidence.json`. Override raw/cache defaults with:
+On macOS, persistent knowledge is stored at `~/Library/Application Support/Raycastify/Wiki/` and disposable state at `~/Library/Caches/Raycastify/`. On Linux, the defaults are `$XDG_DATA_HOME/raycastify/Wiki/` and `$XDG_CACHE_HOME/raycastify/`, falling back to `~/.local/share` and `~/.cache`; configured XDG roots must be absolute. Home paths are resolved dynamically.
+
+Internal catalog state is `capabilities.json`, refreshed when older than six hours and revalidated for the selected extension on each use. Reviewed evidence is kept separately as `evidence.json` in the cache root. Override raw/cache behavior with:
 
 - `RAYCAST_EXTENSIONS_DIR`
 - `RAYCASTIFY_CACHE_FILE`
@@ -50,7 +52,9 @@ python3 scripts/raycastify_capabilities.py wiki-find "today todos"
 python3 scripts/raycastify_capabilities.py wiki-refresh
 ```
 
-The wizard reports `source`, `destination`, and `generation` events backed by actual helper results. Completion includes extension/function/warning counts. A missing extension source requests an actionable `RAYCAST_EXTENSIONS_DIR`; an unwritable installed skill directory fails clearly and never writes elsewhere.
+The wizard reports `source`, `destination`, `migration`, and `generation` events when applicable, all backed by actual helper results. Completion includes extension/function/warning counts. A missing extension source requests an actionable `RAYCAST_EXTENSIONS_DIR`; an unwritable shared data directory fails clearly and never writes elsewhere.
+
+First-use migration safely copies a prior skill-local `Wiki/` and compatible reviewed evidence from `~/.cache/raycastify/`. Originals are retained. Existing shared files always win; different contents are reported as conflicts rather than overwritten. Generated-page ownership remains defined by the generated `.index.json`, so refresh never treats unrelated notes as disposable. The catalog cache is regenerated instead of migrated.
 
 ### Local map contents
 
@@ -66,7 +70,7 @@ The supported raw source is per-extension package manifests plus implementation 
 | Internal route | Compact page pointer and search fields for selective Wiki reading |
 | Evidence | Mechanism classification, extension-relative source hashes, inspection time and explicit verification state |
 
-`Wiki/` is local, gitignored, and stored inside the installed skill package. It contains `index.md`, extension pages, function pages, and a small generated search index. Refresh writes only changed generated pages, removes pages belonging to removed extensions, and does not delete unrelated user-created files.
+The shared `Wiki/` is local and outside the installed skill package. It contains `index.md`, extension pages, function pages, and a small generated search index. Refresh writes only changed generated pages, removes pages belonging to removed extensions, and does not delete unrelated user-created files. Cache, evidence, and Wiki writes use private permissions, atomic replacement, and a shared storage lock. Source-root fingerprints prevent incompatible catalogs or evidence from silently mixing.
 
 Shortcuts, hotkeys, aliases, and user preference values are not collected. Manifest functions start as `metadata_only`; source inspection can promote them to `source_inspected`, and only a successful authorized execution can mark them `execution_verified`. Evidence remains local and becomes stale when its manifest or source changes.
 

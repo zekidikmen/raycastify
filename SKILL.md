@@ -9,7 +9,9 @@ Route an explicitly invoked request through an installed Raycast extension's rea
 
 ## First use
 
-Run `python3 scripts/raycastify_capabilities.py setup` from this skill directory. Installation alone does not execute setup. On the first explicit invocation, show the command's real stage events: source located, resolved `Wiki/` destination beside this `SKILL.md`, and completed extension/function/warning counts. If the source is missing or the installed skill directory is unwritable, report the returned action; do not choose another destination. Returning users receive `already_initialized` and skip generation.
+Run `python3 scripts/raycastify_capabilities.py setup` from this skill directory. Installation alone does not execute setup. On the first explicit invocation, show the command's real stage events: source located, resolved shared Wiki destination, any safe migration result, and completed extension/function/warning counts. Do not prompt for a destination. If the source or shared data directory is unavailable, report the returned action; do not choose another destination. Returning users receive `already_initialized` and skip generation.
+
+On macOS the resolver uses `~/Library/Application Support/Raycastify/Wiki/` for persistent knowledge and `~/Library/Caches/Raycastify/` for disposable state. Linux uses the absolute XDG data/cache roots or their standard home-relative defaults. Separate skill installs for the same OS user therefore consult the same Wiki. The package keeps only `SKILL.md`, scripts, and static references.
 
 This is a multi-file skill package with a deterministic helper, not a self-contained single-file `SKILL.md`. Raw installed Raycast manifests and code remain untouched. The JSON catalog/cache is internal generation state; the generated Markdown Wiki is the reference source for requests.
 
@@ -17,7 +19,9 @@ This is a multi-file skill package with a deterministic helper, not a self-conta
 
 Run `python3 scripts/raycastify_capabilities.py wiki-find "<requested function>"`. Read only the returned function page and its linked extension page when needed; do not load the whole Wiki. The Wiki covers every declared local command and AI tool, its purpose, mode, inputs, provenance, and knowledge status. It intentionally excludes shortcuts, hotkeys, aliases, and user preference values.
 
-The helper refreshes after six hours by default and immediately rechecks the selected extension for removal, manifest changes, or changes to inspected evidence sources. Use `wiki-refresh` for a manual refresh and `wiki-status` for state. `RAYCAST_EXTENSIONS_DIR`, `RAYCASTIFY_CACHE_FILE`, and `RAYCASTIFY_CACHE_TTL_SECONDS` override portable raw/cache defaults; the Wiki location is always resolved from this installed skill directory.
+The helper refreshes after six hours by default and immediately rechecks the selected extension for removal, manifest changes, or changes to inspected evidence sources. Use `wiki-refresh` for a manual refresh and `wiki-status` for state. `RAYCAST_EXTENSIONS_DIR`, `RAYCASTIFY_CACHE_FILE`, and `RAYCASTIFY_CACHE_TTL_SECONDS` override portable raw/cache defaults; the Wiki location is resolved from the OS user data root, never the install directory.
+
+First-use migration is copy-only: a prior skill-local Wiki and compatible legacy evidence may be reused, originals remain untouched, existing shared files take precedence, and conflicts are reported. Do not merge incompatible source-root/schema state manually. Shared writes are lock-protected and atomic.
 
 If no local Wiki page matches, refresh once, then report that Raycast core built-ins and the deferred public catalog are not covered.
 

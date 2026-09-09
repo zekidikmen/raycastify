@@ -4,13 +4,17 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
 import hashlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -18,10 +22,72 @@ from typing import Any, Callable
 
 DEFAULT_TTL_SECONDS = 6 * 60 * 60
 SCHEMA_VERSION = 2
+EVIDENCE_SCHEMA_VERSION = 2
 
 
 class CatalogError(RuntimeError):
     """A user-actionable catalog failure."""
+
+
+@dataclass(frozen=True)
+class StoragePaths:
+    wiki_root: Path
+    cache_root: Path
+    legacy_wiki_roots: tuple[Path, ...]
+    legacy_cache_roots: tuple[Path, ...]
+
+
+def _absolute_env_path(name: str, env: dict[str, str], default: Path) -> Path:
+    raw = env.get(name)
+    if not raw:
+        return default
+    path = Path(raw).expanduser()
+    if not path.is_absolute():
+        raise CatalogError(f"{name} must be an absolute path")
+    return path
+
+
+def resolve_storage_paths(
+    *,
+    platform_name: str | None = None,
+    home: Path | None = None,
+    env: dict[str, str] | None = None,
+    package_root: Path | None = None,
+) -> StoragePaths:
+    """Resolve shared data/cache roots without coupling them to one skill install."""
+    platform_name = platform_name or sys.platform
+    home = Path(home or Path.home()).expanduser()
+    env = dict(os.environ if env is None else env)
+    package_root = Path(package_root or Path(__file__).resolve().parent.parent)
+    legacy_wiki = package_root / "Wiki"
+    legacy_cache = home / ".cache" / "raycastify"
+    if platform_name == "darwin":
+        return StoragePaths(
+            home / "Library" / "Application Support" / "Raycastify" / "Wiki",
+            home / "Library" / "Caches" / "Raycastify",
+            (legacy_wiki,),
+            (legacy_cache,),
+        )
+    data_home = _absolute_env_path("XDG_DATA_HOME", env, home / ".local" / "share")
+    cache_home = _absolute_env_path("XDG_CACHE_HOME", env, home / ".cache")
+    return StoragePaths(
+        data_home / "raycastify" / "Wiki",
+        cache_home / "raycastify",
+        (legacy_wiki,),
+        (() if cache_home / "raycastify" == legacy_cache else (legacy_cache,)),
+    )
+
+
+@contextmanager
+def _storage_lock(path: Path):
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        yield
+    finally:
+        fcntl.flock(descriptor, fcntl.LOCK_UN)
+        os.close(descriptor)
 
 
 def _write_private_json(path: Path, data: dict[str, Any]) -> None:
@@ -55,12 +121,11 @@ def default_cache_path() -> Path:
     configured = os.environ.get("RAYCASTIFY_CACHE_FILE")
     if configured:
         return Path(configured).expanduser()
-    cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
-    return cache_home / "raycastify" / "capabilities.json"
+    return resolve_storage_paths().cache_root / "capabilities.json"
 
 
 def default_wiki_root() -> Path:
-    return Path(__file__).resolve().parent.parent / "Wiki"
+    return resolve_storage_paths().wiki_root
 
 
 def configured_ttl() -> int:
@@ -199,9 +264,15 @@ class CapabilityCatalog:
         self.extensions_root = Path(extensions_root or default_extensions_root())
         self.cache_path = Path(cache_path or default_cache_path())
         self.evidence_path = Path(evidence_path or self.cache_path.with_name("evidence.json"))
+        self.lock_path = self.cache_path.parent / ".storage.lock"
+        self.source_root_id = hashlib.sha256(str(self.extensions_root.resolve()).encode("utf-8")).hexdigest()
         self.now = now
 
     def refresh(self) -> dict[str, Any]:
+        with _storage_lock(self.lock_path):
+            return self._refresh_unlocked()
+
+    def _refresh_unlocked(self) -> dict[str, Any]:
         if not self.extensions_root.is_dir():
             raise CatalogError(f"Raycast extensions directory not found: {self.extensions_root}")
 
@@ -225,6 +296,7 @@ class CapabilityCatalog:
         timestamp = self.now()
         catalog = {
             "schema_version": SCHEMA_VERSION,
+            "source_root_id": self.source_root_id,
             "generated_at": timestamp,
             "generated_at_iso": datetime.fromtimestamp(timestamp, tz=timezone.utc).isoformat(),
             "extensions": extensions,
@@ -241,9 +313,14 @@ class CapabilityCatalog:
         try:
             data = json.loads(self.evidence_path.read_text(encoding="utf-8"))
         except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
-            return {"schema_version": 1, "records": {}}
-        if not isinstance(data, dict) or data.get("schema_version") != 1 or not isinstance(data.get("records"), dict):
-            return {"schema_version": 1, "records": {}}
+            return {"schema_version": EVIDENCE_SCHEMA_VERSION, "source_root_id": self.source_root_id, "records": {}}
+        if (
+            not isinstance(data, dict)
+            or data.get("schema_version") != EVIDENCE_SCHEMA_VERSION
+            or data.get("source_root_id") != self.source_root_id
+            or not isinstance(data.get("records"), dict)
+        ):
+            return {"schema_version": EVIDENCE_SCHEMA_VERSION, "source_root_id": self.source_root_id, "records": {}}
         return data
 
     @staticmethod
@@ -332,9 +409,10 @@ class CapabilityCatalog:
             },
             "verification": dict(verification),
         }
-        evidence = self._read_evidence()
-        evidence["records"][self._evidence_key(extension_name, capability_kind, capability_name)] = record
-        _write_private_json(self.evidence_path, evidence)
+        with _storage_lock(self.lock_path):
+            evidence = self._read_evidence()
+            evidence["records"][self._evidence_key(extension_name, capability_kind, capability_name)] = record
+            _write_private_json(self.evidence_path, evidence)
         return self.refresh()
 
     def _read(self) -> dict[str, Any] | None:
@@ -344,7 +422,11 @@ class CapabilityCatalog:
             return None
         except (OSError, UnicodeError, json.JSONDecodeError):
             return None
-        return data if isinstance(data, dict) and data.get("schema_version") == SCHEMA_VERSION else None
+        return data if (
+            isinstance(data, dict)
+            and data.get("schema_version") == SCHEMA_VERSION
+            and data.get("source_root_id") == self.source_root_id
+        ) else None
 
     @staticmethod
     def _matches(item: dict[str, Any], query: str) -> bool:
@@ -456,10 +538,119 @@ def _write_private_text_if_changed(path: Path, text: str) -> bool:
 class CapabilityWiki:
     """Generate and selectively read a human-oriented local capability wiki."""
 
-    def __init__(self, catalog: CapabilityCatalog, wiki_root: Path | None = None) -> None:
+    def __init__(
+        self,
+        catalog: CapabilityCatalog,
+        wiki_root: Path | None = None,
+        *,
+        legacy_wiki_roots: list[Path] | tuple[Path, ...] | None = None,
+        legacy_cache_roots: list[Path] | tuple[Path, ...] | None = None,
+    ) -> None:
+        paths = resolve_storage_paths()
         self.catalog = catalog
-        self.wiki_root = Path(wiki_root or default_wiki_root())
+        self.wiki_root = Path(wiki_root or paths.wiki_root)
         self.index_path = self.wiki_root / ".index.json"
+        self.lock_path = self.catalog.lock_path
+        self.legacy_wiki_roots = tuple(
+            legacy_wiki_roots if legacy_wiki_roots is not None else (paths.legacy_wiki_roots if wiki_root is None else ())
+        )
+        self.legacy_cache_roots = tuple(
+            legacy_cache_roots
+            if legacy_cache_roots is not None
+            else (paths.legacy_cache_roots if wiki_root is None and catalog.cache_path == default_cache_path() else ())
+        )
+
+    @staticmethod
+    def _copy_tree_without_overwrite(source: Path, destination: Path) -> tuple[int, int]:
+        copied = 0
+        conflicts = 0
+        if not source.is_dir() or source.resolve() == destination.resolve():
+            return copied, conflicts
+        for item in sorted(source.rglob("*")):
+            if not item.is_file() or item.is_symlink():
+                continue
+            relative = item.relative_to(source)
+            target = destination / relative
+            if target.exists():
+                try:
+                    conflicts += item.read_bytes() != target.read_bytes()
+                except OSError:
+                    conflicts += 1
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+            descriptor, temporary = tempfile.mkstemp(prefix=f".{target.stem}-", suffix=target.suffix, dir=target.parent)
+            try:
+                os.fchmod(descriptor, 0o600)
+                with os.fdopen(descriptor, "wb") as output, item.open("rb") as input_file:
+                    shutil.copyfileobj(input_file, output)
+                os.replace(temporary, target)
+                os.chmod(target, 0o600)
+                copied += 1
+            except Exception:
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+                raise
+        return copied, conflicts
+
+    def _migrate_legacy_storage(self) -> dict[str, Any] | None:
+        copied = 0
+        conflicts = 0
+        sources = 0
+        with _storage_lock(self.lock_path):
+            for source in self.legacy_wiki_roots:
+                if source.is_dir() and source.resolve() != self.wiki_root.resolve():
+                    sources += 1
+                    added, found = self._copy_tree_without_overwrite(source, self.wiki_root)
+                    copied += added
+                    conflicts += found
+            for source in self.legacy_cache_roots:
+                if not source.is_dir() or source.resolve() == self.catalog.cache_path.parent.resolve():
+                    continue
+                sources += 1
+                for name in ("evidence.json",):
+                    legacy_file = source / name
+                    target = self.catalog.cache_path.parent / name
+                    if not legacy_file.is_file():
+                        continue
+                    if target.exists():
+                        try:
+                            conflicts += legacy_file.read_bytes() != target.read_bytes()
+                        except OSError:
+                            conflicts += 1
+                        continue
+                    try:
+                        payload = json.loads(legacy_file.read_text(encoding="utf-8"))
+                    except (OSError, UnicodeError, json.JSONDecodeError):
+                        conflicts += 1
+                        continue
+                    if not isinstance(payload, dict) or not isinstance(payload.get("records"), dict):
+                        conflicts += 1
+                        continue
+                    if payload.get("schema_version") == 1:
+                        payload = {
+                            "schema_version": EVIDENCE_SCHEMA_VERSION,
+                            "source_root_id": self.catalog.source_root_id,
+                            "records": payload.get("records", {}),
+                        }
+                    elif (
+                        payload.get("schema_version") != EVIDENCE_SCHEMA_VERSION
+                        or payload.get("source_root_id") != self.catalog.source_root_id
+                    ):
+                        conflicts += 1
+                        continue
+                    _write_private_json(target, payload)
+                    copied += 1
+        if not sources:
+            return None
+        return {
+            "stage": "migration",
+            "status": "completed_with_conflicts" if conflicts else "completed",
+            "copied_count": copied,
+            "conflict_count": conflicts,
+            "policy": "shared_existing_wins; legacy originals retained",
+        }
 
     @staticmethod
     def _status(capability: dict[str, Any]) -> tuple[str, str]:
@@ -563,6 +754,10 @@ class CapabilityWiki:
 
     def refresh(self, catalog: dict[str, Any] | None = None) -> dict[str, Any]:
         catalog = catalog or self.catalog.refresh()
+        with _storage_lock(self.lock_path):
+            return self._refresh_unlocked(catalog)
+
+    def _refresh_unlocked(self, catalog: dict[str, Any]) -> dict[str, Any]:
         previous = self._read_index() or {}
         previously_generated = {
             str(item.get("page"))
@@ -689,17 +884,22 @@ class CapabilityWiki:
         }
 
     def setup(self) -> dict[str, Any]:
+        migration = self._migrate_legacy_storage()
         existing = self._read_index()
         if existing is not None:
+            events = []
+            if migration is not None:
+                events.append(migration)
+            events.append({
+                "stage": "setup",
+                "status": "already_initialized",
+                "extension_count": existing.get("extension_count", 0),
+                "function_count": existing.get("function_count", 0),
+            })
             return {
                 "initialized": True,
                 "knowledge_path": str(self.wiki_root),
-                "events": [{
-                    "stage": "setup",
-                    "status": "already_initialized",
-                    "extension_count": existing.get("extension_count", 0),
-                    "function_count": existing.get("function_count", 0),
-                }],
+                "events": events,
             }
         if not self.catalog.extensions_root.is_dir():
             return {
@@ -715,6 +915,8 @@ class CapabilityWiki:
             {"stage": "source", "status": "located", "path": str(self.catalog.extensions_root)},
             {"stage": "destination", "status": "selected", "path": str(self.wiki_root)},
         ]
+        if migration is not None:
+            events.insert(0, migration)
         try:
             catalog = self.catalog.refresh()
             index = self.refresh(catalog)
@@ -723,7 +925,7 @@ class CapabilityWiki:
                 "stage": "generation",
                 "status": "failed",
                 "message": str(error),
-                "action": "Make the installed skill directory writable and run setup again.",
+                "action": "Make the shared Raycastify data directory writable and run setup again.",
             })
             return {"initialized": False, "knowledge_path": str(self.wiki_root), "events": events}
         events.append({
