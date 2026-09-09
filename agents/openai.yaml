@@ -1,0 +1,6 @@
+interface:
+  display_name: "Raycastify"
+  short_description: "Use installed Raycast extensions locally"
+  default_prompt: "Use $raycastify with Raycast to run a suitable installed extension and show the verified result here."
+policy:
+  allow_implicit_invocation: false
