@@ -67,12 +67,4 @@ Tests use synthetic extension trees and do not read private user content or comm
 
 ## Phase Two roadmap
 
-Not implemented in Phase One:
-
-- Raycast Script Commands
-- Contextual follow-up actions on rendered results
-- Multi-extension workflows
-- Find Extensions: search the local capability map first; when nothing suitable is installed, discover options in the official Raycast Store and present Store links. A Store listing does not prove Raycastify can execute the extension—the installed manifest and underlying mechanism must be verified locally after installation. Automatic extension installation remains out of scope.
-- Deeplink handoff of agent-prepared data back to Raycast
-
-Deeplinks are deferred, not rejected; they require a clear handoff contract and must remain distinct from a verified result returned to the conversation.
+The approved scope split and explicit deferrals are recorded in [ROADMAP.md](ROADMAP.md). Current discovery remains limited to locally installed extensions; the public catalog, global Find Extensions, Suggest Extensions, and other Phase Two work have not shipped.
