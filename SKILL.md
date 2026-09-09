@@ -7,11 +7,19 @@ description: Use only when the user's current request explicitly says Raycast or
 
 Route an explicitly invoked request through an installed Raycast extension's real local mechanism and render the verified result in the agent conversation. Never use GUI or screen automation.
 
-## Discover and select
+## First use
 
-Run `python3 scripts/raycastify_capabilities.py route "<requested function>"` from this skill directory. It searches a prebuilt function-level index of every declared command and AI tool, then revalidates only the selected extension. Use `find "<extension>"` to inspect its full hierarchy. The first use creates a private local cache; later uses refresh it after six hours by default and immediately recheck a selected extension for removal, manifest changes, or changes to evidence source files. Run `refresh` when the user requests a refresh. `RAYCAST_EXTENSIONS_DIR`, `RAYCASTIFY_CACHE_FILE`, and `RAYCASTIFY_CACHE_TTL_SECONDS` override portable defaults.
+Run `python3 scripts/raycastify_capabilities.py setup` from this skill directory. Installation alone does not execute setup. On the first explicit invocation, show the command's real stage events: source located, resolved `Wiki/` destination beside this `SKILL.md`, and completed extension/function/warning counts. If the source is missing or the installed skill directory is unwritable, report the returned action; do not choose another destination. Returning users receive `already_initialized` and skip generation.
 
-The local map preserves extension metadata, extension/command preferences, command modes and arguments, and AI tool input schemas. It intentionally does not inspect or record shortcuts, hotkeys, aliases, or user preference values. Use manifest declarations only for routing. If no local route matches, refresh once, then report that Raycast core built-ins and the deferred public catalog are not present in this map.
+This is a multi-file skill package with a deterministic helper, not a self-contained single-file `SKILL.md`. Raw installed Raycast manifests and code remain untouched. The JSON catalog/cache is internal generation state; the generated Markdown Wiki is the reference source for requests.
+
+## Select from the Wiki
+
+Run `python3 scripts/raycastify_capabilities.py wiki-find "<requested function>"`. Read only the returned function page and its linked extension page when needed; do not load the whole Wiki. The Wiki covers every declared local command and AI tool, its purpose, mode, inputs, provenance, and knowledge status. It intentionally excludes shortcuts, hotkeys, aliases, and user preference values.
+
+The helper refreshes after six hours by default and immediately rechecks the selected extension for removal, manifest changes, or changes to inspected evidence sources. Use `wiki-refresh` for a manual refresh and `wiki-status` for state. `RAYCAST_EXTENSIONS_DIR`, `RAYCASTIFY_CACHE_FILE`, and `RAYCASTIFY_CACHE_TTL_SECONDS` override portable raw/cache defaults; the Wiki location is always resolved from this installed skill directory.
+
+If no local Wiki page matches, refresh once, then report that Raycast core built-ins and the deferred public catalog are not covered.
 
 Inspect only the selected extension's relevant compiled file or source map to establish the current method, inputs, side effects, and result shape. Prefer embedded original source in `.js.map` files. Classify the capability:
 
@@ -21,7 +29,7 @@ Inspect only the selected extension's relevant compiled file or source map to es
 
 Invoke only an independently verified underlying mechanism through available host tools. Do not execute a compiled extension bundle merely because it exports a command, and do not invent a CLI or replacement connector.
 
-After source inspection, store a local evidence record with `record-evidence <json-file>`. The record must identify the installed extension and declared capability, classify its mechanism, name only extension-relative source files, and state whether it was merely code-inspected or actually execution-verified. Evidence is tied to manifest and source hashes; changed evidence becomes `stale`. Never promote `metadata_only` or `source_inspected` to successful execution.
+When a selected page is `metadata_only` or `stale`, inspect only that function's relevant compiled file or source map. Store the finding with `record-evidence <json-file>`, run `wiki-refresh`, and reread the function page. The record must identify the installed extension and declared capability, classify its mechanism, name only extension-relative source files, and state whether it was merely code-inspected or actually execution-verified. Evidence is tied to manifest and source hashes; changed evidence becomes `stale`. Never promote `metadata_only` or `source_inspected` to successful execution.
 
 ## Authorization and safety
 

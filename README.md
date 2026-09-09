@@ -1,6 +1,6 @@
 # Raycastify
 
-Raycastify lets a local coding agent route an explicitly requested task through the real underlying mechanism of an installed Raycast extension, then render the verified result in the conversation. It does not automate Raycast's GUI and does not turn compiled extensions into generic CLIs.
+Raycastify generates a local Markdown Wiki from installed Raycast extensions, uses that Wiki to select a declared function, and—only when evidence supports it—routes an explicitly requested task through the function's underlying mechanism. It does not automate Raycast's GUI or turn compiled extensions into generic CLIs.
 
 ## Requirements
 
@@ -20,7 +20,7 @@ mkdir -p ~/.codex/skills
 gh repo clone zekidikmen/Raycastify ~/.codex/skills/raycastify
 ```
 
-Restart or refresh the local agent's skill discovery after installation. The repository contains no machine-specific extension inventory; discovery happens locally on first use.
+Restart or refresh the local agent's skill discovery after installation. Installation alone does not execute the helper. The repository contains no machine-specific inventory; the first explicit invocation generates local knowledge.
 
 ## Use
 
@@ -33,36 +33,42 @@ Use Raycast to compress this PDF and report the visual result.
 
 `RC`, `Things`, `Apple Mail`, or another app/extension name alone does not activate Raycastify.
 
-The capability catalog is created at `~/.cache/raycastify/capabilities.json`, refreshed when older than six hours, and revalidated for the selected extension on each use. The cache records its last update time. Override defaults with:
+On first use, the setup wizard reports real stages and creates `Wiki/` beside the installed `SKILL.md`. It does not ask for a destination or show simulated percentages. Subsequent invocations skip setup and consult the generated Wiki first.
+
+Internal catalog state is stored at `~/.cache/raycastify/capabilities.json`, refreshed when older than six hours, and revalidated for the selected extension on each use. Evidence remains at `~/.cache/raycastify/evidence.json`. Override raw/cache defaults with:
 
 - `RAYCAST_EXTENSIONS_DIR`
 - `RAYCASTIFY_CACHE_FILE`
 - `RAYCASTIFY_CACHE_TTL_SECONDS`
 
-Manual inspection and refresh:
+Setup, selective lookup, and refresh:
 
 ```sh
-python3 scripts/raycastify_capabilities.py status
-python3 scripts/raycastify_capabilities.py refresh
-python3 scripts/raycastify_capabilities.py find "Things"
-python3 scripts/raycastify_capabilities.py route "today todos"
+python3 scripts/raycastify_capabilities.py setup
+python3 scripts/raycastify_capabilities.py wiki-status
+python3 scripts/raycastify_capabilities.py wiki-find "today todos"
+python3 scripts/raycastify_capabilities.py wiki-refresh
 ```
 
-The helper writes the cache atomically with user-only permissions. Invalid manifests become warnings while valid entries remain usable. Missing roots and local I/O failures return a clear non-zero error.
+The wizard reports `source`, `destination`, and `generation` events backed by actual helper results. Completion includes extension/function/warning counts. A missing extension source requests an actionable `RAYCAST_EXTENSIONS_DIR`; an unwritable installed skill directory fails clearly and never writes elsewhere.
 
 ### Local map contents
 
-The supported configuration source is per-extension package manifests plus implementation bundles/source maps. Raycastify derives a small unified local cache so function requests do not rescan every installed manifest and source artifact.
+The supported raw source is per-extension package manifests plus implementation bundles/source maps. Raycastify derives an internal catalog and a cross-linked Markdown Wiki so requests do not rescan or load every installed source artifact.
 
 | Level | Stored information |
 | --- | --- |
 | Extension | Identity, declared version availability, selected package metadata, extension preferences, manifest provenance |
 | Command | Title, purpose, mode, relevant command metadata, arguments, command preferences |
 | AI tool | Title, purpose, confirmation declaration, input schema and parameters |
-| Route | Compact extension/function identity, purpose, mode and evidence state for fast cached matching |
+| Wiki index | Links to every generated extension page with command/tool counts |
+| Function page | Purpose, inputs, execution guidance, prerequisites, verification and source fingerprints |
+| Internal route | Compact page pointer and search fields for selective Wiki reading |
 | Evidence | Mechanism classification, extension-relative source hashes, inspection time and explicit verification state |
 
-Shortcuts, hotkeys, aliases, and user preference values are not collected. Manifest functions start as `metadata_only`; source inspection can promote them to `source_inspected`, and only a successful authorized execution can mark them `execution_verified`. Evidence is stored separately at `~/.cache/raycastify/evidence.json`, remains local, and becomes stale when its manifest or source changes.
+`Wiki/` is local, gitignored, and stored inside the installed skill package. It contains `index.md`, extension pages, function pages, and a small generated search index. Refresh writes only changed generated pages, removes pages belonging to removed extensions, and does not delete unrelated user-created files.
+
+Shortcuts, hotkeys, aliases, and user preference values are not collected. Manifest functions start as `metadata_only`; source inspection can promote them to `source_inspected`, and only a successful authorized execution can mark them `execution_verified`. Evidence remains local and becomes stale when its manifest or source changes.
 
 To merge a reviewed evidence record:
 
@@ -70,7 +76,7 @@ To merge a reviewed evidence record:
 python3 scripts/raycastify_capabilities.py record-evidence /path/to/local-evidence.json
 ```
 
-The JSON record contains exactly `extension_name`, `capability_kind`, `capability_name`, `classification`, `mechanism`, `source_files`, and `verification`. Source paths must be relative to the selected installed extension. This repository never ships a personal capability map or evidence file.
+Then run `wiki-refresh` so the relevant generated page reflects the finding. The JSON record contains exactly `extension_name`, `capability_kind`, `capability_name`, `classification`, `mechanism`, `source_files`, and `verification`. Source paths must be relative to the selected installed extension. This repository never ships a personal catalog, Wiki, or evidence file.
 
 ## Execution and authorization boundaries
 

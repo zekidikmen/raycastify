@@ -7,6 +7,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import sys
 import tempfile
 import time
@@ -56,6 +57,10 @@ def default_cache_path() -> Path:
         return Path(configured).expanduser()
     cache_home = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
     return cache_home / "raycastify" / "capabilities.json"
+
+
+def default_wiki_root() -> Path:
+    return Path(__file__).resolve().parent.parent / "Wiki"
 
 
 def configured_ttl() -> int:
@@ -415,6 +420,349 @@ class CapabilityCatalog:
         return matches
 
 
+def _slug(value: Any) -> str:
+    clean = re.sub(r"[^a-z0-9]+", "-", str(value or "item").casefold()).strip("-") or "item"
+    suffix = hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:8]
+    return f"{clean[:64]}-{suffix}"
+
+
+def _markdown(value: Any) -> str:
+    return str(value if value is not None else "—").replace("|", "\\|").replace("\n", " ").strip()
+
+
+def _write_private_text_if_changed(path: Path, text: str) -> bool:
+    try:
+        if path.read_text(encoding="utf-8") == text:
+            return False
+    except FileNotFoundError:
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=path.suffix, dir=path.parent)
+    try:
+        os.fchmod(descriptor, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as output:
+            output.write(text)
+        os.replace(temporary, path)
+        os.chmod(path, 0o600)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    return True
+
+
+class CapabilityWiki:
+    """Generate and selectively read a human-oriented local capability wiki."""
+
+    def __init__(self, catalog: CapabilityCatalog, wiki_root: Path | None = None) -> None:
+        self.catalog = catalog
+        self.wiki_root = Path(wiki_root or default_wiki_root())
+        self.index_path = self.wiki_root / ".index.json"
+
+    @staticmethod
+    def _status(capability: dict[str, Any]) -> tuple[str, str]:
+        execution = capability.get("execution", {}).get("state")
+        verification = capability.get("verification", {}).get("state")
+        if verification == "executed_verified":
+            return "execution_verified", "Execution verified"
+        if execution == "source_inspected":
+            return "source_inspected", "Source inspected"
+        if execution == "stale":
+            return "stale", "Stale"
+        return "metadata_only", "Metadata only"
+
+    @staticmethod
+    def _render_inputs(capability: dict[str, Any]) -> list[str]:
+        inputs = capability.get("inputs", {})
+        lines = ["## Inputs", ""]
+        if capability.get("kind") == "command":
+            entries = [("Argument", item) for item in inputs.get("arguments", [])]
+            entries += [("Preference", item) for item in inputs.get("preferences", [])]
+            if not entries:
+                return lines + ["No inputs are declared in the manifest.", ""]
+            lines += ["| Branch | Name | Type | Required | Description |", "| --- | --- | --- | --- | --- |"]
+            for branch, item in entries:
+                lines.append(
+                    f"| {branch} | `{_markdown(item.get('name'))}` | {_markdown(item.get('type'))} | "
+                    f"{_markdown(item.get('required', False))} | {_markdown(item.get('description') or item.get('title'))} |"
+                )
+            return lines + [""]
+        schema = inputs.get("schema", {})
+        parameters = inputs.get("parameters", [])
+        if not schema and not parameters:
+            return lines + ["No inputs are declared in the manifest.", ""]
+        if schema:
+            lines += ["Declared input schema:", "", "```json", json.dumps(schema, indent=2, sort_keys=True), "```", ""]
+        if parameters:
+            lines += ["Declared parameters:", ""]
+            for item in parameters:
+                lines.append(f"- `{_markdown(item.get('name'))}` ({_markdown(item.get('type'))})")
+            lines.append("")
+        return lines
+
+    def _render_function(
+        self,
+        extension: dict[str, Any],
+        capability: dict[str, Any],
+        extension_page: str,
+    ) -> str:
+        state, label = self._status(capability)
+        execution = capability.get("execution", {})
+        verification = capability.get("verification", {})
+        evidence = capability.get("evidence", {})
+        lines = [
+            f"# {_markdown(capability.get('title') or capability.get('name'))}",
+            "",
+            f"[← {_markdown(extension.get('title') or extension.get('name'))}](../../{extension_page}) · [Wiki index](../../index.md)",
+            "",
+            "| Field | Value |",
+            "| --- | --- |",
+            f"| Extension | {_markdown(extension.get('title') or extension.get('name'))} |",
+            f"| Kind | {_markdown(capability.get('kind'))} |",
+            f"| Function ID | `{_markdown(capability.get('name'))}` |",
+            f"| Mode | {_markdown(capability.get('mode'))} |",
+            f"| Knowledge status | **{label}** (`{state}`) |",
+            "",
+            "## Purpose",
+            "",
+            _markdown(capability.get("purpose") or "No purpose is declared."),
+            "",
+            *self._render_inputs(capability),
+            "## Execution guidance",
+            "",
+        ]
+        if state == "metadata_only":
+            lines += ["Not yet inspected. The manifest declaration is routing metadata, not an executable recipe.", ""]
+        elif state == "stale":
+            lines += ["Stale: the manifest or inspected source changed. Reinspect before using this guidance.", ""]
+        else:
+            lines += [
+                f"- Classification: `{_markdown(execution.get('classification'))}`",
+                f"- Mechanism: {_markdown(execution.get('mechanism'))}",
+                "- Prerequisites: verify the named local mechanism, permissions, application state, and authorization for the requested action.",
+                "",
+            ]
+        lines += ["## Verification", "", f"- State: `{_markdown(verification.get('state', 'not_verified'))}`"]
+        if verification.get("checked_at"):
+            lines.append(f"- Checked at: {_markdown(verification['checked_at'])}")
+        if verification.get("summary"):
+            lines.append(f"- Evidence: {_markdown(verification['summary'])}")
+        lines += ["", "## Source provenance", ""]
+        lines.append(f"- Manifest SHA-256: `{_markdown(extension.get('manifest', {}).get('sha256'))}`")
+        version = extension.get("source", {}).get("version", {})
+        lines.append(
+            f"- Declared version: {_markdown(version.get('value'))}"
+            if version.get("state") == "declared" else "- Declared version: unavailable"
+        )
+        for source in evidence.get("source_files", []):
+            lines.append(f"- `{_markdown(source.get('path'))}` SHA-256: `{_markdown(source.get('sha256'))}`")
+        lines += ["", "Static declarations and source inspection never authorize execution or prove runtime success.", ""]
+        return "\n".join(lines)
+
+    def refresh(self, catalog: dict[str, Any] | None = None) -> dict[str, Any]:
+        catalog = catalog or self.catalog.refresh()
+        previous = self._read_index() or {}
+        previously_generated = {
+            str(item.get("page"))
+            for group in (previous.get("extensions", []), previous.get("routes", []))
+            for item in group
+            if isinstance(item, dict) and item.get("page")
+        }
+        self.wiki_root.mkdir(parents=True, exist_ok=True, mode=0o700)
+        expected_relative = {"index.md"}
+        extension_records: list[dict[str, Any]] = []
+        route_records: list[dict[str, Any]] = []
+        index_lines = [
+            "# Raycastify local capability wiki",
+            "",
+            f"Generated from installed extension manifests: {_markdown(catalog.get('generated_at_iso'))}",
+            "",
+            "This wiki describes declared local functions and reviewed evidence. It does not grant permission or prove runtime success.",
+            "",
+            "| Extension | Commands | AI tools |",
+            "| --- | ---: | ---: |",
+        ]
+        for extension in catalog.get("extensions", []):
+            extension_slug = _slug(extension.get("name") or extension.get("title"))
+            extension_rel = f"extensions/{extension_slug}.md"
+            extension_path = self.wiki_root / extension_rel
+            expected_relative.add(extension_rel)
+            capabilities = extension.get("capabilities", [])
+            command_count = sum(item.get("kind") == "command" for item in capabilities)
+            tool_count = sum(item.get("kind") == "tool" for item in capabilities)
+            title = extension.get("title") or extension.get("name")
+            index_lines.append(f"| [{_markdown(title)}]({extension_rel}) | {command_count} | {tool_count} |")
+            extension_records.append({"name": extension.get("name"), "title": title, "page": extension_rel})
+            extension_lines = [
+                f"# {_markdown(title)}",
+                "",
+                "[← Wiki index](../index.md)",
+                "",
+                f"- Extension ID: `{_markdown(extension.get('name'))}`",
+                f"- Declared version: {_markdown(extension.get('source', {}).get('version', {}).get('value', 'unavailable'))}",
+                f"- Manifest SHA-256: `{_markdown(extension.get('manifest', {}).get('sha256'))}`",
+                "",
+                "## Functions",
+                "",
+                "| Kind | Function | Purpose | Status |",
+                "| --- | --- | --- | --- |",
+            ]
+            for capability in capabilities:
+                function_slug = _slug(f"{capability.get('kind')}-{capability.get('name')}")
+                function_rel = f"functions/{extension_slug}/{function_slug}.md"
+                function_path = self.wiki_root / function_rel
+                expected_relative.add(function_rel)
+                state, label = self._status(capability)
+                function_from_extension = f"../functions/{extension_slug}/{function_slug}.md"
+                extension_lines.append(
+                    f"| {_markdown(capability.get('kind'))} | [{_markdown(capability.get('title') or capability.get('name'))}]"
+                    f"({function_from_extension}) | {_markdown(capability.get('purpose'))} | {label} |"
+                )
+                _write_private_text_if_changed(
+                    function_path, self._render_function(extension, capability, extension_rel)
+                )
+                route_records.append({
+                    "extension_name": extension.get("name"),
+                    "extension_title": title,
+                    "capability_kind": capability.get("kind"),
+                    "capability_name": capability.get("name"),
+                    "title": capability.get("title"),
+                    "purpose": capability.get("purpose"),
+                    "evidence_state": state,
+                    "page": function_rel,
+                    "extension_page": extension_rel,
+                })
+            extension_lines.append("")
+            _write_private_text_if_changed(extension_path, "\n".join(extension_lines))
+        index_lines.append("")
+        _write_private_text_if_changed(self.wiki_root / "index.md", "\n".join(index_lines))
+        for relative in previously_generated:
+            path = (self.wiki_root / relative).resolve()
+            try:
+                path.relative_to(self.wiki_root.resolve())
+            except ValueError:
+                continue
+            if path.suffix == ".md" and relative not in expected_relative and path.is_file():
+                path.unlink()
+        functions_root = self.wiki_root / "functions"
+        if functions_root.exists():
+            for directory in sorted((path for path in functions_root.rglob("*") if path.is_dir()), reverse=True):
+                try:
+                    directory.rmdir()
+                except OSError:
+                    pass
+        result = {
+            "schema_version": 1,
+            "catalog_generated_at": catalog.get("generated_at"),
+            "generated_at_iso": catalog.get("generated_at_iso"),
+            "extension_count": len(extension_records),
+            "function_count": len(route_records),
+            "extensions": extension_records,
+            "routes": route_records,
+        }
+        _write_private_json(self.index_path, result)
+        return result
+
+    def _read_index(self) -> dict[str, Any] | None:
+        try:
+            data = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except (FileNotFoundError, OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) and data.get("schema_version") == 1 else None
+
+    def status(self) -> dict[str, Any]:
+        index = self._read_index()
+        if index is None:
+            return {
+                "initialized": False,
+                "knowledge_path": str(self.wiki_root),
+                "source_path": str(self.catalog.extensions_root),
+            }
+        return {
+            "initialized": True,
+            "knowledge_path": str(self.wiki_root),
+            "generated_at_iso": index.get("generated_at_iso"),
+            "extension_count": index.get("extension_count", 0),
+            "function_count": index.get("function_count", 0),
+        }
+
+    def setup(self) -> dict[str, Any]:
+        existing = self._read_index()
+        if existing is not None:
+            return {
+                "initialized": True,
+                "knowledge_path": str(self.wiki_root),
+                "events": [{
+                    "stage": "setup",
+                    "status": "already_initialized",
+                    "extension_count": existing.get("extension_count", 0),
+                    "function_count": existing.get("function_count", 0),
+                }],
+            }
+        if not self.catalog.extensions_root.is_dir():
+            return {
+                "initialized": False,
+                "events": [{
+                    "stage": "source",
+                    "status": "missing",
+                    "path": str(self.catalog.extensions_root),
+                    "action": "Install Raycast extensions or set RAYCAST_EXTENSIONS_DIR to the installed extensions directory.",
+                }],
+            }
+        events = [
+            {"stage": "source", "status": "located", "path": str(self.catalog.extensions_root)},
+            {"stage": "destination", "status": "selected", "path": str(self.wiki_root)},
+        ]
+        try:
+            catalog = self.catalog.refresh()
+            index = self.refresh(catalog)
+        except (OSError, CatalogError) as error:
+            events.append({
+                "stage": "generation",
+                "status": "failed",
+                "message": str(error),
+                "action": "Make the installed skill directory writable and run setup again.",
+            })
+            return {"initialized": False, "knowledge_path": str(self.wiki_root), "events": events}
+        events.append({
+            "stage": "generation",
+            "status": "completed",
+            "extension_count": index["extension_count"],
+            "function_count": index["function_count"],
+            "warning_count": len(catalog.get("warnings", [])),
+        })
+        return {"initialized": True, "knowledge_path": str(self.wiki_root), "events": events}
+
+    @staticmethod
+    def _find_routes(index: dict[str, Any], query: str) -> list[dict[str, Any]]:
+        terms = [term for term in query.casefold().split() if term]
+        matches = []
+        for route in index.get("routes", []):
+            haystack = " ".join(str(route.get(field, "")) for field in (
+                "extension_name", "extension_title", "capability_name", "title", "purpose"
+            )).casefold()
+            if terms and all(term in haystack for term in terms):
+                matches.append(route)
+        return matches
+
+    def find(self, query: str, ttl_seconds: int = DEFAULT_TTL_SECONDS) -> list[dict[str, Any]]:
+        index = self._read_index()
+        if index is None:
+            index = self.refresh(self.catalog.use(ttl_seconds=ttl_seconds))
+        matches = self._find_routes(index, query)
+        if matches:
+            selected = str(matches[0].get("extension_name", ""))
+            catalog = self.catalog.use(ttl_seconds=ttl_seconds, selected=selected)
+            if catalog.get("generated_at") != index.get("catalog_generated_at"):
+                index = self.refresh(catalog)
+                matches = self._find_routes(index, query)
+            return matches
+        index = self.refresh(self.catalog.refresh())
+        return self._find_routes(index, query)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--extensions-dir", type=Path, default=default_extensions_root())
@@ -432,6 +780,11 @@ def _parser() -> argparse.ArgumentParser:
     )
     evidence_parser.add_argument("file", type=Path)
     subparsers.add_parser("status", help="show cache freshness metadata")
+    subparsers.add_parser("setup", help="prepare the local Wiki on first use and report real setup stages")
+    subparsers.add_parser("wiki-refresh", help="refresh the generated local Wiki now")
+    wiki_find_parser = subparsers.add_parser("wiki-find", help="find function pages in the generated local Wiki")
+    wiki_find_parser.add_argument("query")
+    subparsers.add_parser("wiki-status", help="show whether the local Wiki is initialized")
     return parser
 
 
@@ -440,6 +793,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         ttl = configured_ttl() if args.ttl_seconds is None else args.ttl_seconds
         catalog = CapabilityCatalog(args.extensions_dir, args.cache_file)
+        wiki = CapabilityWiki(catalog)
+        exit_code = 0
         if args.command == "refresh":
             result: Any = catalog.refresh()
         elif args.command == "find":
@@ -458,6 +813,23 @@ def main(argv: list[str] | None = None) -> int:
             if not isinstance(payload, dict) or set(payload) != required:
                 raise CatalogError("evidence JSON must contain exactly the documented fields")
             result = catalog.record_evidence(**payload)
+        elif args.command == "setup":
+            result = wiki.setup()
+            exit_code = 0 if result["initialized"] else 2
+        elif args.command == "wiki-refresh":
+            result = wiki.refresh(catalog.refresh())
+        elif args.command == "wiki-find":
+            if not wiki.status()["initialized"]:
+                setup_result = wiki.setup()
+                if not setup_result["initialized"]:
+                    result = {"setup": setup_result, "matches": []}
+                    exit_code = 2
+                else:
+                    result = {"setup": setup_result, "matches": wiki.find(args.query, ttl_seconds=ttl)}
+            else:
+                result = wiki.find(args.query, ttl_seconds=ttl)
+        elif args.command == "wiki-status":
+            result = wiki.status()
         else:
             result = catalog.use(ttl_seconds=ttl)
             if args.command == "status":
@@ -470,7 +842,7 @@ def main(argv: list[str] | None = None) -> int:
                 }
         json.dump(result, sys.stdout, indent=2, sort_keys=True)
         sys.stdout.write("\n")
-        return 0
+        return exit_code
     except CatalogError as error:
         print(f"raycastify: {error}", file=sys.stderr)
         return 2
