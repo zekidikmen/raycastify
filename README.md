@@ -2,6 +2,10 @@
 
 Raycastify generates a local Markdown Wiki from installed Raycast extensions, uses that Wiki to select a declared function, and—only when evidence supports it—routes an explicitly requested task through the function's underlying mechanism. It does not automate Raycast's GUI or turn compiled extensions into generic CLIs.
 
+**Try it** — Ask “$raycastify Which Apple Mail actions are available?” The Python helper builds and searches the Wiki. The agent handles authorized execution separately, subject to local permissions and available integrations.
+
+[Quick start](#install) · [Release notes](CHANGELOG.md) · [MIT license](LICENSE)
+
 ## Requirements
 
 - macOS with Raycast extensions installed
@@ -13,11 +17,11 @@ Ordinary browser ChatGPT cannot execute local extension mechanisms. Raycast core
 
 ## Install
 
-This repository is private. Authenticate GitHub CLI, then clone it directly as the skill:
+Install **v0.1.0** into an unused skill directory. Back up any local edits before upgrading. The shared Wiki stays in Application Support across upgrades.
 
 ```sh
 mkdir -p ~/.codex/skills
-gh repo clone zekidikmen/Raycastify ~/.codex/skills/raycastify
+git clone --depth 1 --branch v0.1.0 https://github.com/zekidikmen/raycastify.git ~/.codex/skills/raycastify
 ```
 
 Restart or refresh the local agent's skill discovery after installation. Installation alone does not execute the helper. The repository contains no machine-specific inventory; the first explicit invocation generates local knowledge.
@@ -28,7 +32,7 @@ Invoke it explicitly and name Raycast in the request:
 
 ```text
 $raycastify Use Raycast to show my Things Today list here.
-Use Raycast to compress this PDF and report the visual result.
+$raycastify Use Raycast to compress this PDF and report the visual result.
 ```
 
 `RC`, `Things`, `Apple Mail`, or another app/extension name alone does not activate Raycastify.
@@ -97,6 +101,12 @@ python3 -m unittest discover -v
 ```
 
 Tests use synthetic extension trees and do not read private user content or commit a local capability inventory.
+
+## Privacy
+
+The helper works locally. Your agent may send selected content to its model provider under your host settings. Review output before sharing logs or Wiki pages. Treat extension code as third-party software. Keep personal inventories and credentials outside the repository.
+
+Raycastify is an independent project and is not affiliated with Raycast.
 
 ## Phase Two roadmap
 
