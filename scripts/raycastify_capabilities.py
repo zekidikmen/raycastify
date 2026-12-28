@@ -92,10 +92,6 @@ def _storage_lock(path: Path):
 
 def _write_private_json(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    try:
-        os.chmod(path.parent, 0o700)
-    except OSError:
-        pass
     descriptor, temporary = tempfile.mkstemp(prefix=f".{path.stem}-", suffix=".json", dir=path.parent)
     try:
         os.fchmod(descriptor, 0o600)
@@ -834,12 +830,14 @@ class CapabilityWiki:
         index_lines.append("")
         _write_private_text_if_changed(self.wiki_root / "index.md", "\n".join(index_lines))
         for relative in previously_generated:
-            path = (self.wiki_root / relative).resolve()
-            try:
-                path.relative_to(self.wiki_root.resolve())
-            except ValueError:
+            # Only remove generated page names. Never follow a link into user notes.
+            slug = r"[a-z0-9-]{1,64}-[a-f0-9]{8}"
+            if not re.fullmatch(rf"(?:extensions/{slug}|functions/{slug}/{slug})[.]md", relative):
                 continue
-            if path.suffix == ".md" and relative not in expected_relative and path.is_file():
+            path = self.wiki_root / relative
+            if path.resolve() != self.wiki_root.resolve() / relative:
+                continue
+            if relative not in expected_relative and path.is_file():
                 path.unlink()
         functions_root = self.wiki_root / "functions"
         if functions_root.exists():

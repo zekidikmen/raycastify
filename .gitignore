@@ -5,3 +5,6 @@ __pycache__/
 .DS_Store
 capabilities.json
 Wiki/
+evidence.json
+outputs/
+work/

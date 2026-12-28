@@ -22,6 +22,25 @@ class CapabilityWikiTests(unittest.TestCase):
         self.wiki_root = self.base / "wiki"
         self.extensions.mkdir()
 
+    def test_refresh_preserves_existing_cache_directory_permissions(self):
+        self.cache.parent.mkdir()
+        self.cache.parent.chmod(0o750)
+        self.catalog().refresh()
+        self.assertEqual(self.cache.parent.stat().st_mode & 0o777, 0o750)
+
+    def test_removed_function_symlink_does_not_delete_user_note(self):
+        manifest = write_manifest(self.extensions, "mail")
+        wiki = CapabilityWiki(self.catalog(), self.wiki_root)
+        index = wiki.refresh(self.catalog().refresh())
+        page = self.wiki_root / index["routes"][0]["page"]
+        note = self.wiki_root / "notes.md"
+        note.write_text("keep me")
+        page.unlink()
+        page.symlink_to(note)
+        manifest.unlink()
+        wiki.refresh(self.catalog().refresh())
+        self.assertEqual(note.read_text(), "keep me")
+
     def tearDown(self):
         self.tempdir.cleanup()
 
